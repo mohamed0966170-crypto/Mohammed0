@@ -1,0 +1,146 @@
+name: win 11 + tailscale + Download.bat script 
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Fixed Password
+        run: |
+          $password = "MR.English2008"
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTHKEY }} --accept-dns=false --hostname=gh-runner-$env:GITHUB_RUN_ID
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          if (-not $tsIP) { exit 1 }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+     
+      - name: Enforce Strict Adult Content Block (IPv4 + IPv6 + Firewall + Policies)
+        run: |
+          # 1. Disable IPv6 completely so browsers cannot bypass IPv4 DNS/Hosts filters
+          Get-NetAdapterBinding -ComponentID ms_tcpip6 | Disable-NetAdapterBinding -Confirm:$false -ErrorAction SilentlyContinue
+
+          # 2. Apply CleanBrowsing Adult Filter DNS using netsh (More reliable than Set-DnsClientServerAddress on Azure)
+          $adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceAlias -notlike '*Tailscale*' -and $_.InterfaceAlias -notlike '*Loopback*' }
+          foreach ($adapter in $adapters) {
+            netsh interface ipv4 set dnsservers name="$($adapter.Name)" static 185.228.168.10 primary
+            netsh interface ipv4 add dnsservers name="$($adapter.Name)" 185.228.169.11 index=2
+          }
+
+          # 3. Block all DNS queries to any DNS server other than CleanBrowsing via Windows Firewall (Prevents DNS bypass)
+          New-NetFirewallRule -DisplayName "Block-Unauthorized-DNS-UDP" -Direction Outbound -Protocol UDP -RemotePort 53 -Action Block | Out-Null
+          New-NetFirewallRule -DisplayName "Block-Unauthorized-DNS-TCP" -Direction Outbound -Protocol TCP -RemotePort 53 -Action Block | Out-Null
+          New-NetFirewallRule -DisplayName "Allow-CleanBrowsing-DNS" -Direction Outbound -Protocol UDP -RemotePort 53 -RemoteAddress 185.228.168.10,185.228.169.11 -Action Allow | Out-Null
+
+          # 4. Enforce SafeSearch & block domains via Windows hosts file
+          $hostsPath = "$env:SystemRoot\System32\drivers\etc\hosts"
+          $entries = @(
+            '',
+            '# --- Adult Content & SafeSearch Block ---',
+            '216.239.38.120 www.google.com google.com',
+            '204.79.197.220 www.bing.com bing.com',
+            '213.180.193.56 yandex.com www.yandex.com yandex.ru www.yandex.ru',
+            '52.142.124.215 duckduckgo.com www.duckduckgo.com',
+            '0.0.0.0 pornhub.com www.pornhub.com ar.pornhub.com',
+            '0.0.0.0 xvideos.com www.xvideos.com',
+            '0.0.0.0 xnxx.com www.xnxx.com',
+            '0.0.0.0 xhamster.com www.xhamster.com',
+            '0.0.0.0 redtube.com www.redtube.com',
+            '0.0.0.0 youporn.com www.youporn.com',
+            '0.0.0.0 spankbang.com www.spankbang.com',
+            '0.0.0.0 eporner.com www.eporner.com',
+            '0.0.0.0 chaturbate.com www.chaturbate.com',
+            '0.0.0.0 onlyfans.com www.onlyfans.com',
+            '0.0.0.0 rule34.xxx www.rule34.xxx',
+            '0.0.0.0 nhentai.net www.nhentai.net'
+          )
+          Add-Content -Path $hostsPath -Value ($entries -join "`r`n") -Encoding ASCII
+
+          # 5. Force SafeSearch & Disable DoH on Chrome, Edge, and Brave
+          $policies = @(
+            'HKLM:\SOFTWARE\Policies\Google\Chrome',
+            'HKLM:\SOFTWARE\Policies\Microsoft\Edge',
+            'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave'
+          )
+          foreach ($pol in $policies) {
+            if (-not (Test-Path $pol)) { New-Item -Path $pol -Force | Out-Null }
+            New-ItemProperty -Path $pol -Name 'ForceGoogleSafeSearch' -Value 1 -PropertyType DWord -Force | Out-Null
+            New-ItemProperty -Path $pol -Name 'ForceYouTubeRestrict' -Value 2 -PropertyType DWord -Force | Out-Null
+            New-ItemProperty -Path $pol -Name 'DnsOverHttpsMode' -Value 'off' -PropertyType String -Force | Out-Null
+          }
+          ipconfig /flushdns
+
+      - name: Verify RDP Accessibility
+        run: |
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) { exit 1 }
+
+      - name: Maintain Connection + Watch RDP User
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: $(echo $env:RDP_CREDS)"
+          Write-Host "==================`n"
+
+          $rdpProfile = "C:\Users\RDP"
+          $startupPath = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+          $downloadPath = "$startupPath\Downloads.bat"
+
+          while ($true) {
+              if (Test-Path $rdpProfile) {
+                  try {
+                      if (-not (Test-Path $startupPath)) {
+                          New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
+                      }
+                      Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
+                      cmd /c $downloadPath
+                      break
+                  } catch { break }
+              } else {
+                  Start-Sleep -Seconds 30
+              }
+          }
+
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active"
+              Start-Sleep -Seconds 300
+          }
+          
